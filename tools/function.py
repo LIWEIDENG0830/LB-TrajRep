@@ -1,6 +1,7 @@
-import torch
 import random
+
 import numpy as np
+import torch
 
 
 def set_dataset(root_read_path):
@@ -22,57 +23,48 @@ def setup_seed(seed):
     torch.backends.cudnn.deterministic = True
 
 
-def pad_traj_list(seq_list, max_length, pad_value = 0.0):
-    value = [1.0 * pad_value for i in range(len(seq_list[0][0]))]
-    final_pad_seq_list = []
-    for seq in seq_list:
-        assert len(seq) <= max_length, "Sequence length {} is larger than max_length {}".format(len(seq), max_length)
+def resolve_torch_device(device=None) -> torch.device:
+    """Resolve a requested device string to an actually available torch.device."""
+    if isinstance(device, torch.device):
+        device_str = str(device)
+    elif device is None:
+        device_str = "auto"
+    else:
+        device_str = str(device).strip() or "auto"
 
-        for j in range(max_length - len(seq)):
-            seq.append(value)
-        final_pad_seq_list.append(seq)
-    return final_pad_seq_list
+    if device_str == "auto":
+        if torch.cuda.is_available():
+            return torch.device("cuda:0")
+        if hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
+            return torch.device("mps")
+        return torch.device("cpu")
 
+    if device_str.startswith("cuda"):
+        if torch.cuda.is_available():
+            if ":" not in device_str:
+                return torch.device("cuda:0")
+            try:
+                index = int(device_str.split(":", 1)[1])
+            except ValueError:
+                return torch.device("cuda:0")
+            if 0 <= index < torch.cuda.device_count():
+                return torch.device(f"cuda:{index}")
+            return torch.device("cuda:0")
+        if hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
+            return torch.device("mps")
+        return torch.device("cpu")
 
+    if device_str == "mps":
+        if hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
+            return torch.device("mps")
+        if torch.cuda.is_available():
+            return torch.device("cuda:0")
+        return torch.device("cpu")
 
-# def initialize_loss(my_dict):
-#     batch_size   = my_dict["batch_size"]
-#     sampling_num = my_dict["sampling_num"]
-#     epoch_num    = my_dict["epoch_num"]
-#     if my_dict["loss_type"] == "triplet":
-#         my_loss = TripletLoss(epoch_num)
-#     else:
-#         raise ValueError("Loss Type Error")
-#     print("Init {} Loss Done !!!".format(my_dict["loss_type"]))
-#     return my_loss
+    if device_str == "cpu":
+        return torch.device("cpu")
 
-# def initialize_model(my_dict, max_traj_length):
-
-#     lon_input_size = my_dict["lon_input_size"]
-#     lat_input_size = my_dict["lat_input_size"]
-#     target_size    = my_dict["target_size"]
-#     batch_size     = my_dict["batch_size"]
-#     sampling_num   = my_dict["sampling_num"]
-#     device         = my_dict["device"]
-#     channel        = my_dict["channel"]
-#     head_num       = my_dict["head_num"]
-    
-#     if ("CNN" in my_dict["network_type"]) and ("0_porto_all" in my_dict["root_read_path"]):
-#         my_net = ConvTraj(lon_input_size, lat_input_size, target_size, batch_size, sampling_num, max_traj_length, channel, device, head_num)
-#     elif ("CNN" in my_dict["network_type"]) and ("0_geolife" in my_dict["root_read_path"]):
-#         my_net = ConvTraj(lon_input_size, lat_input_size, target_size, batch_size, sampling_num, max_traj_length, channel, device, head_num)
-#     elif ("CNN" in my_dict["network_type"]) and ("Test_porto" in my_dict["root_read_path"]):
-#         my_net = SimpleCNN(lon_input_size, lat_input_size, target_size, batch_size, sampling_num, max_traj_length, channel, device, head_num)
-#     elif my_dict["network_type"] == "Global_T":
-#         my_net = Transformer(lon_input_size, lat_input_size, target_size, max_traj_length, device)
-#     elif "Local_T" in my_dict["network_type"]:
-#         windows_size = int(my_dict["network_type"][7:])
-#         my_net = Transformer(lon_input_size, lat_input_size, target_size, max_traj_length, device, mask = "local", k = windows_size)
-#     else:
-#         raise ValueError("Network Type Error")
-    
-#     print("Init {} Model Done !!!".format(my_dict["network_type"]))
-#     return my_net
+    return torch.device(device_str)
 
 if __name__ == '__main__':
     pass

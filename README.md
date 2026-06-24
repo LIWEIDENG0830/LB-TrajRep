@@ -66,42 +66,70 @@ T-Drive (From SIMformer): https://drive.google.com/drive/folders/1Mp4rx9wS4ToTiq
 
 AIS (From SIMformer): https://drive.google.com/drive/folders/1PhjiJaqGAlq8Bp-9hJIks3_XaFnpXRiX
 
-Each dataset directory must contain:
+`--root_read_path` should point to one dataset directory such as `.../Trajectory/Chengdu`.
 
-```
-traj_list
-<dist_type>_train_distance_matrix_result
-<dist_type>_test_distance_matrix_result
+The current code supports both of the following dataset layouts.
+
+Layout A: split trajectory lists + nested distance folders
+
+```text
+<dataset_root>/
+  train_list
+  query_list
+  base_list
+  dfd/dfd_train_distance_matrix_result
+  dfd/dfd_test_distance_matrix_result
+  dtw/dtw_train_distance_matrix_result
+  dtw/dtw_test_distance_matrix_result
+  haus/haus_train_distance_matrix_result
+  haus/haus_test_distance_matrix_result
 ```
 
-For example (DFD distance):
+Layout B: single `traj_list` + flat distance files
 
-```
-dfret_train_distance_matrix_result
-dfret_test_distance_matrix_result
+```text
+<dataset_root>/
+  traj_list
+  <dist_type>_train_distance_matrix_result
+  <dist_type>_test_distance_matrix_result
 ```
 
-Specify the dataset directory via:
+Important notes:
 
-```
---root_read_path
---root_write_path
-```
+- `--root_write_path` must be a writable output directory.
+- `--dist_type` must match the actual folder / file names in your dataset.
+- For the ConvTraj SDD datasets used in our tests, valid examples are `dfd`, `dtw`, `haus`, and `edr`.
 
 ---
 
 ## Reproducing Results
 
-All experiments are run through:
+Run experiments with explicit arguments instead of relying on the default paths in `train.py`.
+
+Below is a tested example for the **PSE** setting (Pivot + Start-End lower bound) with hardness-aware pivot selection on the Chengdu dataset:
 
 ```bash
-python train.py
+python train.py \
+  --network_type PSE \
+  --pivot_strategy point-hard \
+  --landmark_num 32 \
+  --dist_type dfd \
+  --root_read_path ../ConvTrajData/SequenceDistanceDataset/Trajectory/Chengdu \
+  --root_write_path ./Chengdu \
+  --device cuda:0
 ```
 
-Below is an example reproducing the **PSE** setting (Pivot + Start-End lower bound) with hardness-aware pivot selection:
+If your dataset is stored elsewhere, replace only the two path arguments:
 
 ```bash
-python train.py     --network_type PSE     --pivot_strategy point-hard     --landmark_num 32     --dist_type dfret     --root_read_path <dataset_path>     --root_write_path <output_path>     --device cuda:0
+python train.py \
+  --network_type PSE \
+  --pivot_strategy point-hard \
+  --landmark_num 32 \
+  --dist_type dfd \
+  --root_read_path <dataset_path> \
+  --root_write_path <output_path> \
+  --device cuda:0
 ```
 
 After running, the script prints evaluation metrics:
@@ -112,7 +140,24 @@ After running, the script prints evaluation metrics:
 
 These correspond to the ranking metrics reported in the paper.
 
-To reproduce other configurations (SE, PIVOT, IPSE, different pivot strategies, or different distance types), modify:
+Method names in the paper map to the following code arguments:
+
+```text
+PIVOT -> --network_type PIVOT
+IPSE  -> --network_type IPSE
+PSE   -> --network_type PSE
+```
+
+```text
+Random     -> --pivot_strategy point-random
+FPS        -> --pivot_strategy point-fps
+Facility   -> --pivot_strategy point-facility
+KMedoids   -> --pivot_strategy point-kmedoids
+Tightness  -> --pivot_strategy point-tightness
+Hardness   -> --pivot_strategy point-hard
+```
+
+To reproduce other configurations, modify:
 
 ```
 --network_type

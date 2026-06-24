@@ -3,6 +3,8 @@ import numpy as np
 from dataclasses import dataclass
 from typing import List, Literal, Optional, Tuple, Callable
 
+from tools import function
+
 Array = np.ndarray
 
 def traj_to_np(traj) -> Array:
@@ -135,11 +137,7 @@ def select_points_fps_gpu(
     """
     import torch
     
-    # Device resolution
-    if device == "mps":
-        if not torch.backends.mps.is_available():
-            device = "cpu"
-    dev = torch.device(device)
+    dev = function.resolve_torch_device(device)
     
     rng = np.random.default_rng(seed)
     C = points.shape[0]
@@ -387,9 +385,14 @@ def select_points_tightness_greedy_gpu(
     """
     GPU-accelerated point-tightness greedy selection.
     
-    Objective: maximize mean( LB_P(a,b) / (D[a,b]+eps) ) over sampled pairs
-    where LB_P is max over pivots of |phi_p(a)-phi_p(b)|
-    and phi_p(T) = min_{x in T} ||x-p||.
+    Tightness objective in the paper terminology:
+    maximize the average normalized lower bound over sampled trajectory pairs,
+    i.e. mean( LB_P(a,b) / (D[a,b]+eps) ).
+
+    Here LB_P(a,b) is the current pivot lower bound induced by the selected
+    pivot set P:
+    LB_P(a,b) = max_{p in P} |phi_p(a) - phi_p(b)|
+    with phi_p(T) = min_{x in T} ||x-p||.
     
     Key optimizations (same as select_points_hard_greedy_fast_mac):
       - Stack trajectories with padding or bucketing
@@ -403,10 +406,7 @@ def select_points_tightness_greedy_gpu(
         raise ValueError(f"stack_mode must be 'pad' or 'bucket', got {stack_mode}")
 
     # Device resolution
-    if device == "mps":
-        if not torch.backends.mps.is_available():
-            device = "cpu"
-    dev = torch.device(device)
+    dev = function.resolve_torch_device(device)
 
     rng = np.random.default_rng(seed)
     N = len(traj_list)
@@ -414,7 +414,8 @@ def select_points_tightness_greedy_gpu(
     K = min(int(K), C)
 
     # -------------------------
-    # Sample pairs (random pairs, not hard pairs)
+    # Tightness uses uniformly sampled trajectory pairs to estimate the
+    # average bound quality over the whole training distribution.
     # -------------------------
     a, b = _sample_pairs(N, num_pairs=num_pairs, seed=seed)
     num_pairs_actual = a.shape[0]
@@ -439,7 +440,8 @@ def select_points_tightness_greedy_gpu(
     dab = D_train[a, b].astype(np.float32) + eps
     dab_t = torch.as_tensor(dab, dtype=torch.float32, device=dev)  # (num_pairs,)
     
-    # Current lower bound for each pair
+    # cur_t stores the current lower bound LB_P(a,b) for each sampled pair
+    # under the already selected pivot set P.
     cur_t = torch.zeros((num_pairs_actual,), dtype=torch.float32, device=dev)
 
     remaining = np.arange(C, dtype=np.int64)
@@ -557,7 +559,7 @@ def select_points_tightness_greedy_gpu(
         cand_idx_t = torch.as_tensor(cand_idx, dtype=torch.long, device=dev)
         piv_all_t = points_pool_t.index_select(0, cand_idx_t)  # (Ncand, 2)
 
-        # Current objective: mean(cur / dab)
+        # Current Tightness score: average normalized lower bound.
         cur_obj = (cur_t / dab_t).mean()
 
         best_gain = None
@@ -573,10 +575,15 @@ def select_points_tightness_greedy_gpu(
 
             phi_all = _phi_all_for_pivots(piv_t)  # (B, U)
 
+            # For each candidate pivot p, compute the extra lower-bound term
+            # |phi_p(a)-phi_p(b)| on every sampled pair.
             diff = torch.abs(phi_all[:, inv_a_t] - phi_all[:, inv_b_t])  # (B, num_pairs)
+            # Adding a new pivot updates LB_P by a max operation, exactly
+            # matching the pivot lower bound definition in the paper.
             new = torch.maximum(cur_t.unsqueeze(0), diff)                # (B, num_pairs)
             
-            # Objective: mean(new / dab)
+            # Greedy gain = improvement of the Tightness objective after
+            # inserting this candidate pivot into the current set P.
             obj = (new / dab_t.unsqueeze(0)).mean(dim=1)  # (B,)
             gains = obj - cur_obj  # (B,)
 
@@ -586,7 +593,8 @@ def select_points_tightness_greedy_gpu(
                 best_gain = gmax_val
                 best_ci = int(cand_idx[s + int(arg.item())])
 
-        # Commit best
+        # Commit the best pivot, then materialize the updated lower bound
+        # state so the next greedy round starts from the new pivot set P.
         chosen.append(best_ci)
 
         piv_best = points_pool_t[best_ci].unsqueeze(0)  # (1, 2)
@@ -642,7 +650,12 @@ def select_points_hard_greedy_fast_mac(
     eps: float = 1e-12,
 ):
     """
-    Mac(MPS)-friendly hard greedy pivot selection.
+    Hardness-aware greedy pivot selection.
+
+    In paper terms, this variant does not optimize over uniformly sampled
+    pairs. Instead, it concentrates the greedy objective on "hard" neighbor
+    pairs sampled from the true distance matrix, so the selected pivots spend
+    more capacity on genuinely close trajectories that are harder to separate.
 
     Key points:
       - No torch.nanmin (use isnan->inf + min)
@@ -662,17 +675,15 @@ def select_points_hard_greedy_fast_mac(
         raise ValueError(f"stack_mode must be 'pad' or 'bucket', got {stack_mode}")
 
     # device resolve
-    if device == "mps":
-        if not torch.backends.mps.is_available():
-            device = "cpu"
-    dev = torch.device(device)
+    dev = function.resolve_torch_device(device)
 
     rng = np.random.default_rng(seed)
     C = int(points_pool.shape[0])
     K = min(int(K), C)
 
     # -------------------------
-    # sample hard pairs
+    # Hardness samples hard pairs (a,b) where b lies in the true near-neighbor
+    # region of a according to D_train, instead of using uniform random pairs.
     # -------------------------
     a, b = _sample_hard_pairs_from_D(D_train, anchors, hard_k, pairs_per_anchor, seed=seed)
     if a.size == 0:
@@ -692,6 +703,8 @@ def select_points_hard_greedy_fast_mac(
     points_pool_t = torch.as_tensor(points_pool, dtype=torch.float32, device=dev)  # (C,2)
     inv_a_t = torch.as_tensor(inv_a, dtype=torch.long, device=dev)
     inv_b_t = torch.as_tensor(inv_b, dtype=torch.long, device=dev)
+    # cur_t stores the current pivot lower bound LB_P(a,b) on the sampled hard
+    # pairs under the already selected pivot set P.
     cur_t = torch.zeros((num_pairs,), dtype=torch.float32, device=dev)
 
     remaining = np.arange(C, dtype=np.int64)
@@ -821,6 +834,7 @@ def select_points_hard_greedy_fast_mac(
         cand_idx_t = torch.as_tensor(cand_idx, dtype=torch.long, device=dev)
         piv_all_t = points_pool_t.index_select(0, cand_idx_t)  # (Ncand,2)
 
+        # Current Hardness score: mean lower bound on the sampled hard pairs.
         cur_obj = cur_t.mean()
 
         best_gain = None
@@ -836,7 +850,10 @@ def select_points_hard_greedy_fast_mac(
 
             phi_all = _phi_all_for_pivots(piv_t)  # (B,U)
 
+            # Candidate contribution on each hard pair: |phi_p(a)-phi_p(b)|.
             diff = torch.abs(phi_all[:, inv_a_t] - phi_all[:, inv_b_t])  # (B,num_pairs)
+            # The lower bound is updated by max, following
+            # LB_{P U {p}}(a,b) = max(LB_P(a,b), |phi_p(a)-phi_p(b)|).
             new = torch.maximum(cur_t.unsqueeze(0), diff)                # (B,num_pairs)
             gains = new.mean(dim=1) - cur_obj                             # (B,)
 
@@ -846,7 +863,8 @@ def select_points_hard_greedy_fast_mac(
                 best_gain = gmax_val
                 best_ci = int(cand_idx[s + int(arg.item())])
 
-        # commit best
+        # Commit the best hard-aware pivot and carry the updated lower bound to
+        # the next greedy round.
         selected.append(best_ci)
 
         piv_best = points_pool_t[best_ci].unsqueeze(0)  # (1,2)
@@ -874,7 +892,7 @@ def select_points_hard_greedy_fast_gpu(
     stack_mode: str = "bucket",   # "pad" / "bucket"
     bucket_edges: tuple = (16, 32, 64, 128, 256, 512, 1024, 2048, 4096),
     cand_eval_bs: int = 64,       # 每次在 GPU 上并行评估多少个候选点（可调：32/64/128）
-    device: str = "mps",
+    device: str = "cuda:0",
     eps: float = 1e-12,
 ) -> Array:
     """
@@ -914,7 +932,7 @@ def select_points_hard_greedy_fast_gpu(
     # -------------------------
     # torch constants
     # -------------------------
-    dev = torch.device(device)
+    dev = function.resolve_torch_device(device)
     # points_pool -> torch on GPU (float32)
     points_pool_t = torch.as_tensor(points_pool, dtype=torch.float32, device=dev)
 
@@ -1562,10 +1580,7 @@ def select_points_ndcg_greedy_gpu(
         raise ValueError(f"stack_mode must be 'pad' or 'bucket', got {stack_mode}")
 
     # Device resolution
-    if device == "mps":
-        if not torch.backends.mps.is_available():
-            device = "cpu"
-    dev = torch.device(device)
+    dev = function.resolve_torch_device(device)
 
     rng = np.random.default_rng(seed)
     N = D_train.shape[0]
@@ -1999,10 +2014,7 @@ def select_points_facility_location_gpu(
     import torch
 
     # Device resolution
-    if device == "mps":
-        if not torch.backends.mps.is_available():
-            device = "cpu"
-    dev = torch.device(device)
+    dev = function.resolve_torch_device(device)
 
     rng = np.random.default_rng(seed)
     X = np.asarray(points_pool, dtype=np.float32)
@@ -2113,10 +2125,7 @@ def select_points_kmedoids_gpu(
     import torch
 
     # Device resolution
-    if device == "mps":
-        if not torch.backends.mps.is_available():
-            device = "cpu"
-    dev = torch.device(device)
+    dev = function.resolve_torch_device(device)
 
     rng = np.random.default_rng(seed)
     X = np.asarray(points_pool, dtype=np.float32)
@@ -2353,7 +2362,7 @@ class PivotSelectConfig:
     traj_point_rule: str = "mid"
     tight_cand_pool: int = 512
     tight_num_pairs: int = 20000
-    device: str = "cuda:1"  # for future use
+    device: str = "cuda:0"  # for future use
 def select_pivot_points(
     traj_list: List,
     cfg: PivotSelectConfig,
@@ -2371,6 +2380,13 @@ def select_pivot_points(
     """
     strat = cfg.strategy.lower()
     if strat.startswith("point-"):
+        # Paper-to-code mapping for point-based pivot selection:
+        # - point-random    -> Random
+        # - point-fps       -> FPS (Farthest Point Sampling)
+        # - point-facility  -> Facility
+        # - point-kmedoids  -> KMedoids
+        # - point-tightness -> Tightness
+        # - point-hard      -> Hardness
         pool = build_point_pool(
             traj_list,
             per_traj=int(cfg.pool_per_traj),
@@ -2388,6 +2404,10 @@ def select_pivot_points(
             if D_train is None:
                 raise ValueError("point-hard requires D_train (train distance matrix).")
 
+            # NOTE: this is the current main Hardness implementation used by
+            # LB-TrajRep. The function name keeps the original "mac" history,
+            # but the logic is now device-resolved internally and can run on
+            # CUDA / MPS / CPU through resolve_torch_device().
             res1 = select_points_hard_greedy_fast_mac(
                 traj_list=traj_list,
                 D_train=D_train,

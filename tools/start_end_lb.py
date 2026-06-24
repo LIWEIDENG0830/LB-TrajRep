@@ -1,7 +1,9 @@
 # tools/start_end_lb.py
 import numpy as np
-import time
-import pdb
+import torch
+
+from tools import function
+
 def start_end_lb(query_trajs, base_trajs):
     """
     query_trajs, base_trajs: list of traj, each traj shape (L,2)
@@ -25,16 +27,11 @@ def start_end_lb(query_trajs, base_trajs):
         np.sqrt((de * de).sum(axis=2)),
     )
     return lb
-import numpy as np
-import torch
-
-import torch
-import numpy as np
 
 def start_end_lb_gpu(
     query_trajs: list, 
     base_trajs: list, 
-    device: str = "cuda:1",
+    device: str = "cuda:0",
     batch_size: int = 500000 
 ) -> np.ndarray:
     """
@@ -44,7 +41,7 @@ def start_end_lb_gpu(
     1. 使用 Float64 (双精度) 避免精度丢失。
     2. 使用手动广播减法 `(A-B)^2` 代替 `torch.cdist`。
     """
-    dev = torch.device(device)
+    dev = function.resolve_torch_device(device)
 
     Q = len(query_trajs)
     B = len(base_trajs)
