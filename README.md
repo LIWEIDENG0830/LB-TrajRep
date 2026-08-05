@@ -1,6 +1,6 @@
 # LB-TrajRep
 
-**Using Lower-Bound Representations for Trajectory Similarity Learning** (Submitted to VLDB 2026)
+**Using Lower-Bound Representations for Trajectory Similarity Learning** (Accepted by VLDB 2026)
 
 ---
 
